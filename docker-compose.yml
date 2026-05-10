@@ -1,0 +1,350 @@
+version: "3.8"
+
+# =============================================================================
+# RERO-ILS + URN:NBN:ID Full Stack - Docker Compose Orchestration
+# Author: tgondo26 | Platform: Fedora
+# Components: RERO-ILS, RERO-ILS-UI, RERO-MEF, URN Minting, URN Resolver
+# =============================================================================
+
+networks:
+  rero_net:
+    driver: bridge
+  mef_net:
+    driver: bridge
+
+volumes:
+  postgres_data:
+  elasticsearch_data:
+  redis_data:
+  rabbitmq_data:
+  mef_postgres_data:
+  mef_es_data:
+  urn_postgres_data:
+  nginx_certs:
+
+services:
+
+  # ---------------------------------------------------------------------------
+  # INFRASTRUCTURE - Shared Services
+  # ---------------------------------------------------------------------------
+
+  db:
+    image: postgres:14-alpine
+    container_name: rero_postgres
+    restart: unless-stopped
+    environment:
+      POSTGRES_USER: ${POSTGRES_USER:-rero}
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:-rero_secret}
+      POSTGRES_DB: ${POSTGRES_DB:-rero_ils}
+    volumes:
+      - postgres_data:/var/lib/postgresql/data
+      - ./docker/postgres/init.sql:/docker-entrypoint-initdb.d/init.sql
+    ports:
+      - "5432:5432"
+    networks:
+      - rero_net
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U ${POSTGRES_USER:-rero}"]
+      interval: 10s
+      timeout: 5s
+      retries: 5
+
+  elasticsearch:
+    image: docker.elastic.co/elasticsearch/elasticsearch:7.17.9
+    container_name: rero_elasticsearch
+    restart: unless-stopped
+    environment:
+      - discovery.type=single-node
+      - "ES_JAVA_OPTS=-Xms512m -Xmx512m"
+      - xpack.security.enabled=false
+    volumes:
+      - elasticsearch_data:/usr/share/elasticsearch/data
+    ports:
+      - "9200:9200"
+    networks:
+      - rero_net
+    healthcheck:
+      test: ["CMD-SHELL", "curl -f http://localhost:9200/_cluster/health || exit 1"]
+      interval: 30s
+      timeout: 10s
+      retries: 5
+
+  redis:
+    image: redis:7-alpine
+    container_name: rero_redis
+    restart: unless-stopped
+    command: redis-server --appendonly yes
+    volumes:
+      - redis_data:/data
+    ports:
+      - "6379:6379"
+    networks:
+      - rero_net
+    healthcheck:
+      test: ["CMD", "redis-cli", "ping"]
+      interval: 10s
+      timeout: 5s
+      retries: 5
+
+  rabbitmq:
+    image: rabbitmq:3.12-management-alpine
+    container_name: rero_rabbitmq
+    restart: unless-stopped
+    environment:
+      RABBITMQ_DEFAULT_USER: ${RABBITMQ_USER:-rero}
+      RABBITMQ_DEFAULT_PASS: ${RABBITMQ_PASSWORD:-rero_secret}
+    volumes:
+      - rabbitmq_data:/var/lib/rabbitmq
+    ports:
+      - "5672:5672"
+      - "15672:15672"
+    networks:
+      - rero_net
+    healthcheck:
+      test: ["CMD", "rabbitmq-diagnostics", "ping"]
+      interval: 30s
+      timeout: 10s
+      retries: 5
+
+  # ---------------------------------------------------------------------------
+  # RERO-ILS Backend (Invenio/Flask)
+  # ---------------------------------------------------------------------------
+
+  rero-ils:
+    build:
+      context: ./services/rero-ils
+      dockerfile: Dockerfile
+    container_name: rero_ils_app
+    restart: unless-stopped
+    depends_on:
+      db:
+        condition: service_healthy
+      elasticsearch:
+        condition: service_healthy
+      redis:
+        condition: service_healthy
+      rabbitmq:
+        condition: service_healthy
+    environment:
+      - INVENIO_SQLALCHEMY_DATABASE_URI=postgresql+psycopg2://${POSTGRES_USER:-rero}:${POSTGRES_PASSWORD:-rero_secret}@db/${POSTGRES_DB:-rero_ils}
+      - INVENIO_ELASTICSEARCH_HOST=elasticsearch
+      - INVENIO_CACHE_REDIS_URL=redis://redis:6379/0
+      - INVENIO_CELERY_BROKER_URL=amqp://${RABBITMQ_USER:-rero}:${RABBITMQ_PASSWORD:-rero_secret}@rabbitmq//
+      - INVENIO_MEF_HOST=http://rero-mef:5000
+      - INVENIO_URN_MINTING_URL=http://urn-minting:8080
+      - FLASK_ENV=${FLASK_ENV:-production}
+      - SECRET_KEY=${SECRET_KEY:-change_me_in_production}
+    volumes:
+      - ./services/rero-ils/config:/app/config:ro
+    ports:
+      - "5000:5000"
+    networks:
+      - rero_net
+    healthcheck:
+      test: ["CMD-SHELL", "curl -f http://localhost:5000/ping || exit 1"]
+      interval: 30s
+      timeout: 10s
+      retries: 5
+
+  rero-ils-worker:
+    build:
+      context: ./services/rero-ils
+      dockerfile: Dockerfile
+    container_name: rero_ils_worker
+    restart: unless-stopped
+    command: celery -A invenio_app.celery worker --loglevel=info -Q celery,low,high
+    depends_on:
+      - rero-ils
+    environment:
+      - INVENIO_SQLALCHEMY_DATABASE_URI=postgresql+psycopg2://${POSTGRES_USER:-rero}:${POSTGRES_PASSWORD:-rero_secret}@db/${POSTGRES_DB:-rero_ils}
+      - INVENIO_ELASTICSEARCH_HOST=elasticsearch
+      - INVENIO_CACHE_REDIS_URL=redis://redis:6379/0
+      - INVENIO_CELERY_BROKER_URL=amqp://${RABBITMQ_USER:-rero}:${RABBITMQ_PASSWORD:-rero_secret}@rabbitmq//
+    networks:
+      - rero_net
+
+  # ---------------------------------------------------------------------------
+  # RERO-ILS-UI (Angular Frontend)
+  # ---------------------------------------------------------------------------
+
+  rero-ils-ui:
+    build:
+      context: ./services/rero-ils-ui
+      dockerfile: Dockerfile
+    container_name: rero_ils_ui
+    restart: unless-stopped
+    environment:
+      - API_BASE_URL=http://rero-ils:5000
+    ports:
+      - "4200:80"
+    networks:
+      - rero_net
+    depends_on:
+      - rero-ils
+
+  # ---------------------------------------------------------------------------
+  # RERO-MEF (Multilingual Entity File)
+  # ---------------------------------------------------------------------------
+
+  mef-db:
+    image: postgres:14-alpine
+    container_name: rero_mef_postgres
+    restart: unless-stopped
+    environment:
+      POSTGRES_USER: ${MEF_POSTGRES_USER:-mef}
+      POSTGRES_PASSWORD: ${MEF_POSTGRES_PASSWORD:-mef_secret}
+      POSTGRES_DB: ${MEF_POSTGRES_DB:-rero_mef}
+    volumes:
+      - mef_postgres_data:/var/lib/postgresql/data
+    networks:
+      - mef_net
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U ${MEF_POSTGRES_USER:-mef}"]
+      interval: 10s
+      timeout: 5s
+      retries: 5
+
+  mef-elasticsearch:
+    image: docker.elastic.co/elasticsearch/elasticsearch:7.17.9
+    container_name: rero_mef_elasticsearch
+    restart: unless-stopped
+    environment:
+      - discovery.type=single-node
+      - "ES_JAVA_OPTS=-Xms256m -Xmx256m"
+      - xpack.security.enabled=false
+    volumes:
+      - mef_es_data:/usr/share/elasticsearch/data
+    networks:
+      - mef_net
+    healthcheck:
+      test: ["CMD-SHELL", "curl -f http://localhost:9200/_cluster/health || exit 1"]
+      interval: 30s
+      timeout: 10s
+      retries: 5
+
+  rero-mef:
+    build:
+      context: ./services/rero-mef
+      dockerfile: Dockerfile
+    container_name: rero_mef_app
+    restart: unless-stopped
+    depends_on:
+      mef-db:
+        condition: service_healthy
+      mef-elasticsearch:
+        condition: service_healthy
+    environment:
+      - INVENIO_SQLALCHEMY_DATABASE_URI=postgresql+psycopg2://${MEF_POSTGRES_USER:-mef}:${MEF_POSTGRES_PASSWORD:-mef_secret}@mef-db/${MEF_POSTGRES_DB:-rero_mef}
+      - INVENIO_ELASTICSEARCH_HOST=mef-elasticsearch
+      - FLASK_ENV=${FLASK_ENV:-production}
+      - SECRET_KEY=${MEF_SECRET_KEY:-change_mef_secret}
+    ports:
+      - "5001:5000"
+    networks:
+      - rero_net
+      - mef_net
+    healthcheck:
+      test: ["CMD-SHELL", "curl -f http://localhost:5000/ping || exit 1"]
+      interval: 30s
+      timeout: 10s
+      retries: 5
+
+  # ---------------------------------------------------------------------------
+  # URN:NBN:ID Minting Service (FastAPI + Python)
+  # ---------------------------------------------------------------------------
+
+  urn-db:
+    image: postgres:14-alpine
+    container_name: rero_urn_postgres
+    restart: unless-stopped
+    environment:
+      POSTGRES_USER: ${URN_POSTGRES_USER:-urn}
+      POSTGRES_PASSWORD: ${URN_POSTGRES_PASSWORD:-urn_secret}
+      POSTGRES_DB: ${URN_POSTGRES_DB:-urn_nbn}
+    volumes:
+      - urn_postgres_data:/var/lib/postgresql/data
+      - ./docker/postgres/urn_init.sql:/docker-entrypoint-initdb.d/init.sql
+    networks:
+      - rero_net
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U ${URN_POSTGRES_USER:-urn}"]
+      interval: 10s
+      timeout: 5s
+      retries: 5
+
+  urn-minting:
+    build:
+      context: ./services/urn-minting
+      dockerfile: Dockerfile
+    container_name: rero_urn_minting
+    restart: unless-stopped
+    depends_on:
+      urn-db:
+        condition: service_healthy
+    environment:
+      - DATABASE_URL=postgresql+asyncpg://${URN_POSTGRES_USER:-urn}:${URN_POSTGRES_PASSWORD:-urn_secret}@urn-db/${URN_POSTGRES_DB:-urn_nbn}
+      - URN_PREFIX=${URN_PREFIX:-urn:nbn:id}
+      - NAMESPACE_CODE=${NAMESPACE_CODE:-YOUR_NAMESPACE}
+      - API_SECRET_KEY=${URN_API_KEY:-change_urn_api_key}
+      - RERO_ILS_CALLBACK_URL=http://rero-ils:5000/api/documents/{doc_pid}/urn
+    ports:
+      - "8080:8080"
+    networks:
+      - rero_net
+    healthcheck:
+      test: ["CMD-SHELL", "curl -f http://localhost:8080/health || exit 1"]
+      interval: 15s
+      timeout: 5s
+      retries: 5
+
+  # ---------------------------------------------------------------------------
+  # URN:NBN:ID Resolver Service (FastAPI + Python)
+  # ---------------------------------------------------------------------------
+
+  urn-resolver:
+    build:
+      context: ./services/urn-resolver
+      dockerfile: Dockerfile
+    container_name: rero_urn_resolver
+    restart: unless-stopped
+    depends_on:
+      urn-db:
+        condition: service_healthy
+    environment:
+      - DATABASE_URL=postgresql+asyncpg://${URN_POSTGRES_USER:-urn}:${URN_POSTGRES_PASSWORD:-urn_secret}@urn-db/${URN_POSTGRES_DB:-urn_nbn}
+      - URN_PREFIX=${URN_PREFIX:-urn:nbn:id}
+      - RERO_ILS_BASE_URL=${RERO_ILS_PUBLIC_URL:-http://localhost}
+      - RESOLVER_BASE_URL=${RESOLVER_PUBLIC_URL:-http://localhost/resolver}
+    ports:
+      - "8081:8081"
+    networks:
+      - rero_net
+    healthcheck:
+      test: ["CMD-SHELL", "curl -f http://localhost:8081/health || exit 1"]
+      interval: 15s
+      timeout: 5s
+      retries: 5
+
+  # ---------------------------------------------------------------------------
+  # NGINX Reverse Proxy
+  # ---------------------------------------------------------------------------
+
+  nginx:
+    image: nginx:1.25-alpine
+    container_name: rero_nginx
+    restart: unless-stopped
+    depends_on:
+      - rero-ils
+      - rero-ils-ui
+      - uro-mef
+      - urn-minting
+      - urn-resolver
+    volumes:
+      - ./nginx/nginx.conf:/etc/nginx/nginx.conf:ro
+      - ./nginx/conf.d:/etc/nginx/conf.d:ro
+      - nginx_certs:/etc/nginx/certs
+    ports:
+      - "80:80"
+      - "443:443"
+    networks:
+      - rero_net
